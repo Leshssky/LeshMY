@@ -40,7 +40,7 @@ if(game==='memory'){let seq=[],pos=0,cols=['#286fff','#ef4444','#16a34a','#f59e0
 }
 document.querySelectorAll('[data-game]').forEach(b=>b.onclick=()=>{game=b.dataset.game;if(waiting)startGame();else{let a=$('#gameArea');a.hidden=false;a.innerHTML='<b>Выбрано: '+b.querySelector('strong').textContent+'</b><p class="sub">Игра запустится во время ожидания ответа.</p>'}});
 $('#gameOn').checked=localStorage.getItem('leshGame')!=='off';$('#gameOn').onchange=e=>{localStorage.setItem('leshGame',e.target.checked?'on':'off');if(!e.target.checked)stopGame()};
-const AI_ENDPOINT = 'PASTE_YOUR_CLOUDFLARE_WORKER_URL_HERE/chat';
+const AI_ENDPOINT = 'https://leshmy-ai.myrzabek-serikbay.workers.dev/chat';
 async function send(text){text=text.trim();if(!text||waiting)return;add(text,'user');$('#input').value='';waiting=true;let m=add('','ai');m.innerHTML='<span class="typing"><i></i><i></i><i></i></span>';startGame();
   if(AI_ENDPOINT.startsWith('https://')&&!AI_ENDPOINT.includes('PASTE_YOUR_CLOUDFLARE')){
     try{const response=await fetch(AI_ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,mode})});const data=await response.json();if(!response.ok)throw new Error(data.error||'Ошибка сервера');stopGame();m.textContent=data.reply||'Сервер не вернул ответ.'}
