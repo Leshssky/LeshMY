@@ -1,4 +1,4 @@
-```html
+
 <!doctype html>
 <html lang="ru">
 <head>
@@ -309,6 +309,7 @@ let waiting=false;
 let timer=null;
 let history=[];
 let activeController=null;
+let manuallyStopped=false;
 
 const D={
 ru:{placeholder:'Напиши сообщение...',settings:'Настройки',theme:'Тема',themeHint:'Оформление сайта',dark:'Тёмная',light:'Светлая',language:'Язык',languageHint:'Язык интерфейса',growth:'Саморазвитие',growthHint:'Автоматическое обучение модели пока не подключено.',subtitle:'ИИ-ассистент для повседневных задач',fast:'Быстрый',fastHint:'Быстрые ответы',smart:'Умный',smartHint:'Более подробные ответы',disclaimer:'LeshMY не человек. Его ответы могут содержать ошибки или неточную информацию.',q1:'Что ты умеешь?',q2:'Помоги с идеей',q3:'Объясни проще',thinking:'Думает',thought:'Думал',error:'Не удалось получить ответ.',quota:'Превышен лимит Gemini. Попробуй позже.',overload:'Модель перегружена. Попробуй немного позже.',auth:'Ошибка авторизации API. Проверь настройки Worker.',timeout:'Время ожидания истекло. Попробуй ещё раз.',empty:'Модель вернула пустой ответ.',server:'Ошибка сервера. Попробуй позже.',network:'Не удалось подключиться к серверу.',stopped:'Запрос остановлен.'},
@@ -418,31 +419,15 @@ s.textContent=Math.floor((Date.now()-start)/1000)+' s';
 },250);
 }
 
-function typeAnswer(el,text){
-return new Promise(done=>{
-const a=Array.from(text);
-let i=0;
-function tick(){
-i=Math.min(i+3,a.length);
-el.textContent=a.slice(0,i).join('');
-scrollDown();
-if(i<a.length)requestAnimationFrame(tick);
-else done();
-}
-if(a.length>1600){el.textContent=text;done();}
-else requestAnimationFrame(tick);
-});
-}
-
 function errorText(err){
-if(err.name==='AbortError')return tr('timeout');
+if(err.name==='AbortError')return manuallyStopped?tr('stopped'):tr('timeout');
 if(err.message==='QUOTA')return tr('quota');
 if(err.message==='OVERLOAD')return tr('overload');
 if(err.message==='AUTH')return tr('auth');
 if(err.message==='EMPTY')return tr('empty');
 if(err.message==='SERVER')return tr('server');
 if(err.message==='NETWORK')return tr('network');
-if(err.message==='STOPPED')return tr('stopped');
+if(err.message==='STREAM')return 'Поток ответа прервался. Попробуй ещё раз.';
 return tr('error');
 }
 
@@ -453,6 +438,7 @@ if(!text||waiting)return;
 add(text,'user');
 $('#input').value='';
 waiting=true;
+manuallyStopped=false;
 $('#sendBtn').disabled=true;
 $('#stopBtn').hidden=false;
 
@@ -462,74 +448,131 @@ thinking(item.bubble,start);
 
 const controller=new AbortController();
 activeController=controller;
-
 const timeout=setTimeout(()=>controller.abort(),60000);
 
 try{
-const outgoingHistory=history.slice(-20);
+  // Worker получает историю в формате {role, text}.
+  const outgoingHistory=history.slice(-12).map(message=>({
+    role:message.role,
+    text:message.text
+  }));
 
-const res=await fetch(API,{
-method:'POST',
-headers:{'Content-Type':'application/json'},
-body:JSON.stringify({
-message:text,
-mode,
-history:outgoingHistory
-}),
-signal:controller.signal
-});
+  const res=await fetch(API,{
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({
+      message:text,
+      mode,
+      history:outgoingHistory
+    }),
+    signal:controller.signal
+  });
 
-const data=await res.json().catch(()=>({}));
+  if(!res.ok){
+    const data=await res.json().catch(()=>({}));
+    const status=data.status||res.status;
 
-if(!res.ok){
-const status=data.status||res.status;
-if(status===429)throw Error('QUOTA');
-if(status===503)throw Error('OVERLOAD');
-if(status===401||status===403)throw Error('AUTH');
-throw Error('SERVER');
-}
+    if(status===429)throw Error('QUOTA');
+    if(status===503)throw Error('OVERLOAD');
+    if(status===401||status===403)throw Error('AUTH');
+    throw Error('SERVER');
+  }
 
-const answer=data.reply||data.answer;
-if(typeof answer!=='string'||!answer.trim())throw Error('EMPTY');
+  if(!res.body)throw Error('EMPTY');
 
-history.push({role:'user',parts:[{text}]});
-history.push({role:'model',parts:[{text:answer}]});
-history=history.slice(-20);
+  stopTimer();
+  item.bubble.textContent='';
 
-stopTimer();
-item.bubble.textContent='';
-await typeAnswer(item.bubble,answer);
+  const reader=res.body.getReader();
+  const decoder=new TextDecoder();
+  let buffer='';
+  let answer='';
 
-const meta=document.createElement('div');
-meta.className='meta';
-meta.textContent=tr('thought')+' '+((Date.now()-start)/1000).toFixed(1)+' s';
-item.wrap.append(meta);
-scrollDown();
+  try{
+    while(true){
+      const {value,done}=await reader.read();
+      if(done)break;
+
+      buffer+=decoder.decode(value,{stream:true});
+      buffer=buffer.replace(/\r\n/g,'\n');
+
+      const events=buffer.split('\n\n');
+      buffer=events.pop()||'';
+
+      for(const event of events){
+        const line=event.split('\n')
+          .find(line=>line.startsWith('data:'));
+
+        if(!line)continue;
+
+        const raw=line.slice(5).trim();
+        if(!raw||raw==='[DONE]')continue;
+
+        let chunk;
+        try{
+          chunk=JSON.parse(raw);
+        }catch{
+          continue;
+        }
+
+        if(chunk.error)throw Error('STREAM');
+
+        if(typeof chunk.text==='string'){
+          answer+=chunk.text;
+          item.bubble.textContent=answer;
+          scrollDown();
+        }
+      }
+    }
+  }finally{
+    reader.releaseLock();
+  }
+
+  answer=answer.trim();
+  if(!answer)throw Error('EMPTY');
+
+  // Сохраняем только успешно завершённые сообщения.
+  history.push(
+    {role:'user',text},
+    {role:'model',text:answer}
+  );
+  history=history.slice(-12);
+
+  const meta=document.createElement('div');
+  meta.className='meta';
+  meta.textContent=tr('thought')+' '+
+    ((Date.now()-start)/1000).toFixed(1)+' s';
+  item.wrap.append(meta);
+  scrollDown();
 
 }catch(err){
-stopTimer();
-if(err.name==='AbortError'&&controller.signal.aborted){
-console.warn('LeshMY request timed out or stopped.');
-}
-console.error('LeshMY request:',err);
-item.bubble.textContent=errorText(err);
+  stopTimer();
+  console.error('LeshMY request:',err);
 
-}catchPlaceholder:{
-}
+  if(err.name==='AbortError'){
+    item.bubble.textContent=manuallyStopped
+      ?tr('stopped')
+      :tr('timeout');
+  }else{
+    item.bubble.textContent=errorText(err);
+  }
 
-finally{
-clearTimeout(timeout);
-stopTimer();
-activeController=null;
-waiting=false;
-$('#sendBtn').disabled=false;
-$('#stopBtn').hidden=true;
-$('#input').focus();
+}finally{
+  clearTimeout(timeout);
+  stopTimer();
+  activeController=null;
+  waiting=false;
+  $('#sendBtn').disabled=false;
+  $('#stopBtn').hidden=true;
+  $('#input').focus();
 }
 }
 
 $('#stopBtn').onclick=()=>{
-if(activeController)activeController.abort();
+if(activeController){
+manuallyStopped=true;
+activeController.abort();
+}
 };
 
 $('#form').onsubmit=e=>{
@@ -543,4 +586,3 @@ b.onclick=()=>send(b.dataset.prompt);
 </script>
 </body>
 </html>
-```
